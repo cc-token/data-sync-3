@@ -38,8 +38,49 @@ def bind_with_retry(token, max_retries=3):
     return r
 
 
-def collect_user_trade(user_id, token, skip_bind=False):
-    """采集单个用户的交易记录"""
+def _safe_post_json(url, token, payload=None, max_retries=2):
+    """安全 POST JSON 并处理 429/网络异常退避重试，永远返回 dict。"""
+    delays = (10, 20)
+    last_err = "unknown"
+    for attempt in range(max_retries + 1):
+        try:
+            resp = requests.post(url, headers=HDR(token), json=payload, timeout=30)
+            status = getattr(resp, "status_code", 200)
+            if status == 429:
+                last_err = "HTTP 429 rate limited"
+                if attempt < max_retries:
+                    time.sleep(delays[min(attempt, len(delays) - 1)])
+                    continue
+                return {"code": 429, "msg": last_err}
+            if status >= 500:
+                last_err = f"HTTP {status}"
+                if attempt < max_retries:
+                    time.sleep(delays[min(attempt, len(delays) - 1)])
+                    continue
+                return {"code": -1, "msg": last_err}
+            data = resp.json()
+            if not isinstance(data, dict):
+                return {"code": -1, "msg": f"non-dict response: {type(data).__name__}"}
+            if data.get("code") == 429:
+                last_err = data.get("msg") or "code 429 rate limited"
+                if attempt < max_retries:
+                    time.sleep(delays[min(attempt, len(delays) - 1)])
+                    continue
+                return data
+            return data
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+            last_err = f"网络错误: {type(e).__name__}"
+            if attempt < max_retries:
+                time.sleep(delays[min(attempt, len(delays) - 1)])
+                continue
+            return {"code": -1, "msg": last_err}
+        except requests.exceptions.RequestException as e:
+            return {"code": -1, "msg": f"网络错误: {type(e).__name__}"}
+        except Exception as e:
+            return {"code": -1, "msg": f"{type(e).__name__}: {e}"}
+    return {"code": -1, "msg": last_err}
+def collect_user_trade(user_id, token, skip_bind=False, deadline=None):
+    """采集单个用户的交易记录；deadline 为可选的 monotonic 截止时间。"""
     print(f"采集用户交易: user_id={user_id}, token={token[:8]}...")
 
     # 1. bind（批量模式下可能已绑定，跳过）
@@ -55,22 +96,18 @@ def collect_user_trade(user_id, token, skip_bind=False):
 
     # 2. get_task_info - 获取用户监控任务信息
     print("[2/3] get_task_info...")
-    try:
-        info_r = requests.post(f"{API}/api/v1/task/get_task_info",
-                               headers=HDR(token), json={"task_id": str(user_id)}, timeout=30).json()
-    except requests.exceptions.RequestException as e:
-        return {"user_id": user_id, "error": "get_task_info_failed", "detail": f"网络错误: {type(e).__name__}"}
-    except Exception as e:
-        return {"user_id": user_id, "error": "get_task_info_failed", "detail": f"{type(e).__name__}: {e}"}
+    info_r = _safe_post_json(f"{API}/api/v1/task/get_task_info", token, payload={"task_id": str(user_id)})
     if info_r.get("code") != 200:
         return {"user_id": user_id, "error": "get_task_info_failed", "detail": info_r.get("msg", "")}
 
-    task_info = info_r.get("data", {})
-    # API 返回用户信息在 data.info 列表中，提取第一个元素
+    raw_data = info_r.get("data")
+    task_info = raw_data if isinstance(raw_data, dict) else {}
     if isinstance(task_info, dict) and "info" in task_info:
-        info_list = task_info.get("info", [])
-        if isinstance(info_list, list) and info_list:
+        info_list = task_info.get("info")
+        if isinstance(info_list, list) and info_list and isinstance(info_list[0], dict):
             task_info = info_list[0]
+        else:
+            task_info = {}
     time.sleep(1.1)
 
     # 3. get_task_business - 获取交易记录（分页）
@@ -78,35 +115,53 @@ def collect_user_trade(user_id, token, skip_bind=False):
     all_trades = []
     page = 1
     total_pages = 1
+    MAX_PAGES = 100  # 安全上限：5000 条；正常情况下由总页数和批次截止时间决定
 
-    while page <= total_pages:
-        try:
-            trade_r = requests.post(f"{API}/api/v1/task/get_task_business",
-                                    headers=HDR(token),
-                                    json={"task_id": str(user_id), "page_index": page,
-                                          "page_size": 50, "type": "ALL"}, timeout=30).json()
-        except requests.exceptions.RequestException as e:
-            if page == 1:
-                return {"user_id": user_id, "error": "get_task_business_failed",
-                        "detail": f"网络错误: {type(e).__name__}"}
-            break
-        except Exception as e:
-            if page == 1:
-                return {"user_id": user_id, "error": "get_task_business_failed",
-                        "detail": f"{type(e).__name__}: {e}"}
-            break
+    while page <= total_pages and page <= MAX_PAGES:
+        if deadline is not None and time.monotonic() >= deadline:
+            return {
+                "user_id": user_id,
+                "task_info": task_info,
+                "trades": all_trades,
+                "trade_count": len(all_trades),
+                "error": "batch_deadline_exceeded",
+                "detail": f"page {page}/{total_pages} not fetched before batch deadline",
+                "incomplete": True,
+                "partial_count": len(all_trades),
+            }
+        trade_r = _safe_post_json(
+            f"{API}/api/v1/task/get_task_business",
+            token,
+            payload={"task_id": str(user_id), "page_index": page, "page_size": 50, "type": "ALL"},
+        )
         if trade_r.get("code") != 200:
             if page == 1:
                 return {"user_id": user_id, "error": "get_task_business_failed",
                         "detail": trade_r.get("msg", "")}
-            break
+            return {
+                "user_id": user_id,
+                "task_info": task_info,
+                "trades": all_trades,
+                "trade_count": len(all_trades),
+                "error": "partial_trade_fetch_failed",
+                "detail": f"page {page}/{total_pages} failed: {trade_r.get('msg', '')}",
+                "incomplete": True,
+                "partial_count": len(all_trades),
+            }
 
-        trade_data = trade_r.get("data", {})
-        # API 返回交易数据在 trades 字段，不是 data 字段
-        items = trade_data.get("trades", [])
+        raw_td = trade_r.get("data")
+        trade_data = raw_td if isinstance(raw_td, dict) else {}
+        raw_items = trade_data.get("trades")
+        items = raw_items if isinstance(raw_items, list) else []
         all_trades.extend(items)
 
-        total_count = trade_data.get("total", 0)
+        raw_total = trade_data.get("total")
+        if isinstance(raw_total, (int, float)) and not isinstance(raw_total, bool):
+            total_count = max(0, int(raw_total))
+        elif isinstance(raw_total, str) and raw_total.strip().isdigit():
+            total_count = int(raw_total.strip())
+        else:
+            total_count = 0
         total_pages = max(1, (total_count + 49) // 50)
 
         # 软封锁检测：API 返回 total > 0 但 trades 为空
@@ -118,8 +173,20 @@ def collect_user_trade(user_id, token, skip_bind=False):
 
         print(f"  page {page}/{total_pages}, got {len(items)} trades")
         page += 1
-        if page <= total_pages:
+        if page <= total_pages and page <= MAX_PAGES:
             time.sleep(1.1)
+        if page > MAX_PAGES and page <= total_pages:
+            print(f"  [max_pages={MAX_PAGES}] 已达上限，仍有 {total_pages - MAX_PAGES} 页未采集")
+            return {
+                "user_id": user_id,
+                "task_info": task_info,
+                "trades": all_trades,
+                "trade_count": len(all_trades),
+                "error": "page_limit_reached",
+                "detail": f"fetched {MAX_PAGES}/{total_pages} pages",
+                "incomplete": True,
+                "partial_count": len(all_trades),
+            }
 
     return {
         "user_id": user_id,
@@ -127,11 +194,11 @@ def collect_user_trade(user_id, token, skip_bind=False):
         "trades": all_trades,
         "trade_count": len(all_trades),
         "error": None,
+        "incomplete": False,
     }
 
-
-def collect_user_inventory(user_id, token, skip_bind=False):
-    """采集单个用户的库存快照"""
+def collect_user_inventory(user_id, token, skip_bind=False, deadline=None):
+    """采集单个用户的库存快照；deadline 为可选的 monotonic 截止时间。"""
     print(f"采集用户库存: user_id={user_id}, token={token[:8]}...")
 
     # 1. bind（批量模式下可能已绑定，跳过）
@@ -147,85 +214,122 @@ def collect_user_inventory(user_id, token, skip_bind=False):
 
     # 2. get_task_info - 包含库存信息
     print("[2/2] get_task_info...")
-    try:
-        info_r = requests.post(f"{API}/api/v1/task/get_task_info",
-                               headers=HDR(token), json={"task_id": str(user_id)}, timeout=30).json()
-    except requests.exceptions.RequestException as e:
-        return {"user_id": user_id, "error": "get_task_info_failed", "detail": f"网络错误: {type(e).__name__}"}
-    except Exception as e:
-        return {"user_id": user_id, "error": "get_task_info_failed", "detail": f"{type(e).__name__}: {e}"}
+    if deadline is not None and time.monotonic() >= deadline:
+        return {"user_id": user_id, "error": "batch_deadline_exceeded",
+                "detail": "deadline reached before inventory request", "incomplete": True}
+    info_r = _safe_post_json(f"{API}/api/v1/task/get_task_info", token, payload={"task_id": str(user_id)})
     if info_r.get("code") != 200:
         return {"user_id": user_id, "error": "get_task_info_failed", "detail": info_r.get("msg", "")}
 
-    task_info = info_r.get("data", {})
-    # API 返回用户信息在 data.info 列表中，提取第一个元素
+    raw_data = info_r.get("data")
+    task_info = raw_data if isinstance(raw_data, dict) else {}
     if isinstance(task_info, dict) and "info" in task_info:
-        info_list = task_info.get("info", [])
-        if isinstance(info_list, list) and info_list:
+        info_list = task_info.get("info")
+        if isinstance(info_list, list) and info_list and isinstance(info_list[0], dict):
             task_info = info_list[0]
+        else:
+            task_info = {}
 
     return {
         "user_id": user_id,
         "task_info": task_info,
         "error": None,
+        "incomplete": False,
     }
 
-
-def collect_batch(user_list, action):
-    """批量采集多个用户，同一 Token 只 bind 一次"""
+def collect_batch(user_list, action, deadline_seconds=780):
+    """批量采集多个用户，按物理 Token 去重仅 bind 一次。"""
+    batch_deadline = time.monotonic() + deadline_seconds if deadline_seconds is not None else None
     if not TOKENS:
         return {str(u.get("user_id", "")): {"user_id": str(u.get("user_id", "")),
                 "error": "bind_failed", "detail": "无可用 Token"} for u in user_list}
 
-    # 收集需要的 Token 索引（去重）
-    token_indices = sorted(set(u.get("token_index", 0) for u in user_list))
-    bound_tokens = {}  # token_index -> token_value，已绑定的 Token
+    def _eff_idx(raw):
+        try:
+            return int(raw) % len(TOKENS)
+        except (TypeError, ValueError):
+            return 0
 
-    # 逐个 bind 每个需要的 Token
-    print(f"\n=== 批量绑定 {len(token_indices)} 个 Token ===")
-    for idx in token_indices:
-        token = TOKENS[idx % len(TOKENS)]
+    eff_indices = sorted(set(_eff_idx(u.get("token_index", 0)) for u in user_list))
+    bound_by_token = {}  # token_str -> bool
+    bound_eff_tokens = {}  # eff_idx -> token_str
+
+    print(f"\n=== 批量绑定 {len(eff_indices)} 个 Token 索引 ===")
+    for idx in eff_indices:
+        if batch_deadline is not None and time.monotonic() >= batch_deadline:
+            print("  批次时间预算已耗尽，停止绑定剩余 Token")
+            break
+        token = TOKENS[idx]
+        if token in bound_by_token:
+            if bound_by_token[token]:
+                bound_eff_tokens[idx] = token
+            continue
         print(f"  bind Token[{idx}] ({token[:8]}...)")
         bind_r = bind_with_retry(token)
-        if bind_r.get("code") == 200:
-            bound_tokens[idx] = token
+        ok = bind_r.get("code") == 200
+        bound_by_token[token] = ok
+        if ok:
+            bound_eff_tokens[idx] = token
             print(f"  bind Token[{idx}]: 成功")
             time.sleep(5)
         else:
             print(f"  bind Token[{idx}]: 失败 code={bind_r.get('code')}")
 
-    # 串行采集每个用户
     print(f"\n=== 批量采集 {len(user_list)} 个用户 ({action}) ===")
     results = {}
     for i, user in enumerate(user_list):
         uid = str(user.get("user_id", ""))
-        token_index = user.get("token_index", 0)
-        token = bound_tokens.get(token_index)
+        eff_idx = _eff_idx(user.get("token_index", 0))
+        token = bound_eff_tokens.get(eff_idx)
+        if action == "trade" and batch_deadline is not None and len(user_list) > 1:
+            remaining_users = len(user_list) - i
+            remaining_seconds = batch_deadline - time.monotonic()
+            user_deadline = time.monotonic() + max(30.0, remaining_seconds / remaining_users)
+            user_deadline = min(user_deadline, batch_deadline)
+        else:
+            user_deadline = batch_deadline
 
         if not token:
-            results[uid] = {"user_id": uid, "error": "bind_failed",
-                            "detail": f"Token[{token_index}] 绑定失败，跳过采集"}
-            print(f"  [{i+1}/{len(user_list)}] user_id={uid}: Token[{token_index}] 未绑定，跳过")
+            results[uid] = {
+                "user_id": uid,
+                "error": "bind_failed",
+                "token_index": eff_idx,
+                "token_prefix": TOKENS[eff_idx][:8],
+                "detail": f"Token[{eff_idx}] 绑定失败，跳过采集",
+            }
+            print(f"  [{i+1}/{len(user_list)}] user_id={uid}: Token[{eff_idx}] 未绑定，跳过")
             continue
 
-        skip_bind = token_index in bound_tokens
-        print(f"\n  [{i+1}/{len(user_list)}] user_id={uid}, Token[{token_index}]")
-
-        if action == "trade":
-            result = collect_user_trade(uid, token, skip_bind=skip_bind)
-        elif action == "inventory":
-            result = collect_user_inventory(uid, token, skip_bind=skip_bind)
-        else:
-            result = {"user_id": uid, "error": f"未知 action: {action}"}
+        print(f"\n  [{i+1}/{len(user_list)}] user_id={uid}, Token[{eff_idx}]")
+        if batch_deadline is not None and time.monotonic() >= batch_deadline:
+            result = {
+                "user_id": uid,
+                "error": "batch_deadline_exceeded",
+                "detail": "batch time budget exhausted before user",
+                "incomplete": True,
+            }
+            results[uid] = result
+            continue
+        try:
+            if action == "trade":
+                result = collect_user_trade(uid, token, skip_bind=True, deadline=user_deadline)
+            elif action == "inventory":
+                result = collect_user_inventory(uid, token, skip_bind=True, deadline=batch_deadline)
+            else:
+                result = {"user_id": uid, "error": f"未知 action: {action}"}
+        except Exception as e:
+            result = {
+                "user_id": uid,
+                "error": f"unhandled_{type(e).__name__}",
+                "detail": str(e)[:200],
+            }
 
         results[uid] = result
 
-        # 用户之间间隔 2 秒
         if i < len(user_list) - 1:
             time.sleep(2)
 
     return results
-
 
 def main():
     user_id = ""
@@ -239,7 +343,11 @@ def main():
         if arg == "--action" and i + 1 < len(sys.argv):
             action = sys.argv[i + 1]
         if arg == "--token-index" and i + 1 < len(sys.argv):
-            token_index = int(sys.argv[i + 1])
+            raw_idx = sys.argv[i + 1].strip()
+            try:
+                token_index = int(raw_idx) if raw_idx else 0
+            except ValueError:
+                token_index = 0
         if arg == "--user-list" and i + 1 < len(sys.argv):
             user_list_json = sys.argv[i + 1]
 
@@ -265,6 +373,8 @@ def main():
         success = sum(1 for r in results.values() if not r.get("error"))
         failed = sum(1 for r in results.values() if r.get("error"))
         print(f"结果: {success} 成功, {failed} 失败")
+        if failed:
+            sys.exit(1)
         return
 
     # 单用户模式（向后兼容）
@@ -286,7 +396,8 @@ def main():
     with open("result.json", "w", encoding="utf-8") as f:
         json.dump(result, f, ensure_ascii=False, indent=2)
     print(f"保存: result.json")
-
+    if result.get("error") or result.get("incomplete"):
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()
