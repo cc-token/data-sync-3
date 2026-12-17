@@ -1,4 +1,9 @@
 name: CSQAQ User Collect
+run-name: "CSQAQ User Collect [${{ inputs.trace_id || github.run_id }}]"
+
+concurrency:
+  group: user-collect-${{ github.repository }}
+  cancel-in-progress: false
 
 on:
   workflow_dispatch:
@@ -19,10 +24,10 @@ on:
         description: '用户列表JSON（批量模式，如 [{"user_id":"123","token_index":0}]）'
         required: false
         default: ''
-
-concurrency:
-  group: csqaq-user-collect-${{ github.repository }}
-  cancel-in-progress: false
+      trace_id:
+        description: '唯一追踪ID'
+        required: false
+        default: ''
 
 jobs:
   collect:
@@ -55,9 +60,7 @@ jobs:
           fi
 
       - name: Upload result
-        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: result
           path: result.json
-          if-no-files-found: warn
