@@ -2,7 +2,10 @@ import requests
 import time
 import json
 import os
+import re
 import sys
+import tempfile
+import hashlib
 
 API = "https://api.csqaq.com"
 HDR = lambda token: {"ApiToken": token, "User-Agent": "Mozilla/5.0", "Content-Type": "application/json"}
@@ -10,11 +13,58 @@ HDR = lambda token: {"ApiToken": token, "User-Agent": "Mozilla/5.0", "Content-Ty
 TOKENS = [t.strip() for t in os.environ.get("CSQAQ_TOKENS", "").split(",") if t.strip()]
 
 
+def _token_fingerprint(token):
+    return hashlib.sha256((token or "").encode("utf-8")).hexdigest()[:16]
+
+
+def _bind_failure(token, response=None, exc=None):
+    """绑定失败分类；只有明确 Token 失效才允许后续自动轮换。"""
+    response = response if isinstance(response, dict) else {}
+    status_code = response.get("http_status")
+    api_code = response.get("code")
+    raw_msg = response.get("msg") or response.get("message") or ""
+    msg = str(raw_msg)[:160]
+    if token:
+        msg = msg.replace(token, "<redacted>")
+    msg = re.sub(r"(?i)(api[_-]?token\s*[:=]\s*)\S+", r"\1<redacted>", msg)
+    lowered = msg.lower()
+    explicit_bad_token = bool(re.search(
+        r"令牌(?:失效|无效|过期|错误)|token\s*(?:is\s*)?(?:invalid|expired|revoked)|invalid\s+token",
+        lowered,
+    ))
+    if response.get("failure_kind") in {"network", "rate_limited", "server_error"}:
+        kind = response["failure_kind"]
+    elif exc is not None:
+        kind = "timeout" if isinstance(exc, requests.exceptions.Timeout) else "network"
+    elif api_code == 429 or status_code == 429:
+        kind = "rate_limited"
+    elif (isinstance(api_code, int) and api_code >= 500) or (status_code and status_code >= 500):
+        kind = "server_error"
+    elif (api_code in (401, 403) or status_code in (401, 403)) and explicit_bad_token:
+        kind = "unauthorized"
+    elif api_code in (401, 403) or status_code in (401, 403):
+        kind = "auth_rejected"
+    elif api_code == -1 or status_code is None:
+        kind = "network_or_unknown"
+    else:
+        kind = "rejected"
+    return {
+        "failure_kind": kind,
+        "api_code": api_code,
+        "http_status": status_code,
+        "message": msg,
+        "exception": type(exc).__name__ if exc is not None else "",
+    }
+
+
 def bind_with_retry(token, max_retries=3):
     """bind_local_ip，429频率限制时等待30s重试"""
+    r = {"code": -1, "msg": "unknown"}
     for attempt in range(max_retries + 1):
         try:
             r = requests.post(f"{API}/api/v1/sys/bind_local_ip", headers=HDR(token), timeout=30).json()
+            if not isinstance(r, dict):
+                return {"code": -1, "msg": f"invalid json: {type(r).__name__}"}
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
             if attempt < max_retries:
                 print(f"  bind 网络错误({type(e).__name__}), 10s后重试 ({attempt+1}/{max_retries})...")
@@ -79,8 +129,41 @@ def _safe_post_json(url, token, payload=None, max_retries=2):
         except Exception as e:
             return {"code": -1, "msg": f"{type(e).__name__}: {e}"}
     return {"code": -1, "msg": last_err}
-def collect_user_trade(user_id, token, skip_bind=False, deadline=None):
-    """采集单个用户的交易记录；deadline 为可选的 monotonic 截止时间。"""
+
+
+def _parse_trade_epoch(trade: dict):
+    """提取交易记录中的时间戳（秒），支持数字与常见日期字符串。"""
+    if not isinstance(trade, dict):
+        return None
+    from datetime import datetime
+    for key in ("created_at", "trade_time", "time", "create_time", "timestamp"):
+        val = trade.get(key)
+        if val is None or val == "":
+            continue
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return float(val) / 1000.0 if val > 1e11 else float(val)
+        s = str(val).strip()
+        if s.isdigit():
+            num = float(s)
+            return num / 1000.0 if num > 1e11 else num
+        if s.endswith("Z"):
+            s = s[:-1]
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+            try:
+                return datetime.strptime(s[:19] if len(s) > 19 and "T" in s else s, fmt).timestamp()
+            except ValueError:
+                continue
+    return None
+
+
+def _parse_since_epoch(since_time):
+    if since_time is None or since_time == "":
+        return None
+    return _parse_trade_epoch({"created_at": since_time})
+
+
+def collect_user_trade(user_id, token, skip_bind=False, deadline=None, since_time=None, checkpoint_cb=None):
+    """采集单个用户的交易记录；支持 deadline、增量游标 since_time 与断点回调 checkpoint_cb。"""
     print(f"采集用户交易: user_id={user_id}, token={token[:8]}...")
 
     # 1. bind（批量模式下可能已绑定，跳过）
@@ -91,7 +174,8 @@ def collect_user_trade(user_id, token, skip_bind=False, deadline=None):
         bind_r = bind_with_retry(token)
         print(f"  bind: code={bind_r.get('code')}")
         if bind_r.get("code") != 200:
-            return {"user_id": user_id, "error": "bind_failed", "detail": bind_r.get("msg", "")}
+            return {"user_id": user_id, "error": "bind_failed", "detail": bind_r.get("msg", ""),
+                    "bind_error": _bind_failure(token, response=bind_r)}
         time.sleep(5)
 
     # 2. get_task_info - 获取用户监控任务信息
@@ -116,6 +200,8 @@ def collect_user_trade(user_id, token, skip_bind=False, deadline=None):
     page = 1
     total_pages = 1
     MAX_PAGES = 100  # 安全上限：5000 条；正常情况下由总页数和批次截止时间决定
+    since_epoch = _parse_since_epoch(since_time)
+    incremental_stopped = False
 
     while page <= total_pages and page <= MAX_PAGES:
         if deadline is not None and time.monotonic() >= deadline:
@@ -135,6 +221,17 @@ def collect_user_trade(user_id, token, skip_bind=False, deadline=None):
             payload={"task_id": str(user_id), "page_index": page, "page_size": 50, "type": "ALL"},
         )
         if trade_r.get("code") != 200:
+            err_msg = str(trade_r.get("msg", "") or "")
+            if re.search(r"绑定.*IP|IP不符|当前环境IP", err_msg, re.IGNORECASE):
+                print(f"  [IP变更] page {page} 检测到 IP 绑定失效，尝试自动重绑...")
+                rebind_r = bind_with_retry(token, max_retries=1)
+                if rebind_r.get("code") == 200:
+                    trade_r = _safe_post_json(
+                        f"{API}/api/v1/task/get_task_business",
+                        token,
+                        payload={"task_id": str(user_id), "page_index": page, "page_size": 50, "type": "ALL"},
+                    )
+        if trade_r.get("code") != 200:
             if page == 1:
                 return {"user_id": user_id, "error": "get_task_business_failed",
                         "detail": trade_r.get("msg", "")}
@@ -153,7 +250,18 @@ def collect_user_trade(user_id, token, skip_bind=False, deadline=None):
         trade_data = raw_td if isinstance(raw_td, dict) else {}
         raw_items = trade_data.get("trades")
         items = raw_items if isinstance(raw_items, list) else []
-        all_trades.extend(items)
+
+        if since_epoch is not None and items:
+            fresh_items = []
+            for tr in items:
+                tr_ep = _parse_trade_epoch(tr)
+                if tr_ep is not None and tr_ep <= since_epoch:
+                    incremental_stopped = True
+                    continue
+                fresh_items.append(tr)
+            all_trades.extend(fresh_items)
+        else:
+            all_trades.extend(items)
 
         raw_total = trade_data.get("total")
         if isinstance(raw_total, (int, float)) and not isinstance(raw_total, bool):
@@ -172,6 +280,14 @@ def collect_user_trade(user_id, token, skip_bind=False, deadline=None):
                     "task_info": task_info}
 
         print(f"  page {page}/{total_pages}, got {len(items)} trades")
+        if callable(checkpoint_cb):
+            try:
+                checkpoint_cb(page, total_pages, list(all_trades))
+            except Exception:
+                pass
+        if incremental_stopped:
+            print(f"  [增量游标] 已触及 since_time={since_time}，提前结束翻页")
+            break
         page += 1
         if page <= total_pages and page <= MAX_PAGES:
             time.sleep(1.1)
@@ -195,7 +311,9 @@ def collect_user_trade(user_id, token, skip_bind=False, deadline=None):
         "trade_count": len(all_trades),
         "error": None,
         "incomplete": False,
+        "incremental_stopped": incremental_stopped,
     }
+
 
 def collect_user_inventory(user_id, token, skip_bind=False, deadline=None):
     """采集单个用户的库存快照；deadline 为可选的 monotonic 截止时间。"""
@@ -209,7 +327,8 @@ def collect_user_inventory(user_id, token, skip_bind=False, deadline=None):
         bind_r = bind_with_retry(token)
         print(f"  bind: code={bind_r.get('code')}")
         if bind_r.get("code") != 200:
-            return {"user_id": user_id, "error": "bind_failed", "detail": bind_r.get("msg", "")}
+            return {"user_id": user_id, "error": "bind_failed", "detail": bind_r.get("msg", ""),
+                    "bind_error": _bind_failure(token, response=bind_r)}
         time.sleep(5)
 
     # 2. get_task_info - 包含库存信息
@@ -237,7 +356,34 @@ def collect_user_inventory(user_id, token, skip_bind=False, deadline=None):
         "incomplete": False,
     }
 
-def collect_batch(user_list, action, deadline_seconds=780):
+
+def _write_checkpoint_atomic(path: str, payload: dict):
+    """原子写入断点文件，防止中途中断损坏已有 JSON。"""
+    if not path:
+        return
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".ckpt_", suffix=".tmp", dir=parent or ".")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = None
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, path)
+    except Exception:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def collect_batch(user_list, action, deadline_seconds=780, checkpoint_file=None):
     """批量采集多个用户，按物理 Token 去重仅 bind 一次。"""
     batch_deadline = time.monotonic() + deadline_seconds if deadline_seconds is not None else None
     if not TOKENS:
@@ -253,6 +399,7 @@ def collect_batch(user_list, action, deadline_seconds=780):
     eff_indices = sorted(set(_eff_idx(u.get("token_index", 0)) for u in user_list))
     bound_by_token = {}  # token_str -> bool
     bound_eff_tokens = {}  # eff_idx -> token_str
+    bind_errors = {}  # eff_idx -> structured failure
 
     print(f"\n=== 批量绑定 {len(eff_indices)} 个 Token 索引 ===")
     for idx in eff_indices:
@@ -273,7 +420,8 @@ def collect_batch(user_list, action, deadline_seconds=780):
             print(f"  bind Token[{idx}]: 成功")
             time.sleep(5)
         else:
-            print(f"  bind Token[{idx}]: 失败 code={bind_r.get('code')}")
+            bind_errors[idx] = _bind_failure(token, response=bind_r)
+            print(f"  bind Token[{idx}]: 失败 code={bind_r.get('code')} kind={bind_errors[idx]['failure_kind']}")
 
     print(f"\n=== 批量采集 {len(user_list)} 个用户 ({action}) ===")
     results = {}
@@ -294,8 +442,13 @@ def collect_batch(user_list, action, deadline_seconds=780):
                 "user_id": uid,
                 "error": "bind_failed",
                 "token_index": eff_idx,
+                "token_fingerprint": _token_fingerprint(TOKENS[eff_idx]),
                 "token_prefix": TOKENS[eff_idx][:8],
                 "detail": f"Token[{eff_idx}] 绑定失败，跳过采集",
+                "bind_error": dict(bind_errors.get(eff_idx) or {
+                    "failure_kind": "unknown", "api_code": None,
+                    "http_status": None, "message": "", "exception": "",
+                }),
             }
             print(f"  [{i+1}/{len(user_list)}] user_id={uid}: Token[{eff_idx}] 未绑定，跳过")
             continue
@@ -312,7 +465,27 @@ def collect_batch(user_list, action, deadline_seconds=780):
             continue
         try:
             if action == "trade":
-                result = collect_user_trade(uid, token, skip_bind=True, deadline=user_deadline)
+                def _on_ckpt(page, total_pages, partial_trades, _uid=uid):
+                    if checkpoint_file:
+                        _write_checkpoint_atomic(
+                            checkpoint_file,
+                            {
+                                "user_id": _uid,
+                                "page": page,
+                                "total_pages": total_pages,
+                                "partial_count": len(partial_trades),
+                                "completed_users": dict(results),
+                            },
+                        )
+
+                result = collect_user_trade(
+                    uid,
+                    token,
+                    skip_bind=True,
+                    deadline=user_deadline,
+                    since_time=user.get("since_time"),
+                    checkpoint_cb=_on_ckpt if checkpoint_file else None,
+                )
             elif action == "inventory":
                 result = collect_user_inventory(uid, token, skip_bind=True, deadline=batch_deadline)
             else:
@@ -331,11 +504,14 @@ def collect_batch(user_list, action, deadline_seconds=780):
 
     return results
 
+
 def main():
     user_id = ""
     action = "trade"
     token_index = 0
     user_list_json = ""
+    since_time = None
+    checkpoint_file = None
 
     for i, arg in enumerate(sys.argv):
         if arg == "--user-id" and i + 1 < len(sys.argv):
@@ -350,6 +526,10 @@ def main():
                 token_index = 0
         if arg == "--user-list" and i + 1 < len(sys.argv):
             user_list_json = sys.argv[i + 1]
+        if arg == "--since-time" and i + 1 < len(sys.argv):
+            since_time = sys.argv[i + 1]
+        if arg == "--checkpoint-file" and i + 1 < len(sys.argv):
+            checkpoint_file = sys.argv[i + 1]
 
     if not TOKENS:
         print("错误: 未设置CSQAQ_TOKENS环境变量")
@@ -364,7 +544,7 @@ def main():
             sys.exit(1)
 
         print(f"批量采集: {len(user_list)} 个用户, action={action}")
-        results = collect_batch(user_list, action)
+        results = collect_batch(user_list, action, checkpoint_file=checkpoint_file)
 
         with open("result.json", "w", encoding="utf-8") as f:
             json.dump(results, f, ensure_ascii=False, indent=2)
@@ -386,7 +566,19 @@ def main():
     print(f"用户采集: user_id={user_id}, action={action}, token_index={token_index}")
 
     if action == "trade":
-        result = collect_user_trade(user_id, token)
+        def _single_ckpt(page, total_pages, partial_trades):
+            if checkpoint_file:
+                _write_checkpoint_atomic(
+                    checkpoint_file,
+                    {"user_id": user_id, "page": page, "total_pages": total_pages, "trades": partial_trades},
+                )
+
+        result = collect_user_trade(
+            user_id,
+            token,
+            since_time=since_time,
+            checkpoint_cb=_single_ckpt if checkpoint_file else None,
+        )
     elif action == "inventory":
         result = collect_user_inventory(user_id, token)
     else:
@@ -398,6 +590,7 @@ def main():
     print(f"保存: result.json")
     if result.get("error") or result.get("incomplete"):
         sys.exit(1)
+
 
 if __name__ == "__main__":
     main()
